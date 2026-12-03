@@ -211,11 +211,13 @@ TOOLS = [
     },
     {
         "name": "panel_verdict",
-        "description": ("Record whether a finding held up when you checked it "
-                        "yourself: confirmed (reproduced) or rejected "
-                        "(ruled out). Call this after reproducing, per hard "
-                        "rule 3. It builds each seat's measured track record "
-                        "on real work, which summaries and panel_seats show."),
+        "description": ("Record a finding's check outcome: confirmed "
+                        "(reproduced), rejected (ruled out), or unresolved "
+                        "(missing check or inconclusive evidence; a nonblank "
+                        "note is required). Verification is separate from "
+                        "lineage agreement. Unresolved never enters the "
+                        "confirmed/rejected ratio. Refreshes the run's "
+                        "JSON/Markdown and each seat's measured track record."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -223,8 +225,10 @@ TOOLS = [
                 "finding": _str("Finding id from the summary's first column, "
                                 "e.g. 3fa2c91b."),
                 "verdict": {"type": "string",
-                            "enum": ["confirmed", "rejected"]},
-                "note": _str("Optional: how you checked it."),
+                            "enum": ["confirmed", "rejected", "unresolved"]},
+                "note": _str("How you checked it. Required and nonblank for "
+                             "unresolved: explain the missing check or "
+                             "inconclusive evidence."),
                 "verification_audits": VERIFICATION_AUDITS,
                 "verdicts": {"type": "array",
                              "description": "Several at once instead of "
@@ -232,10 +236,14 @@ TOOLS = [
                              "items": {"type": "object", "properties": {
                                  "finding": {"type": "string"},
                                  "verdict": {"type": "string",
-                                             "enum": ["confirmed",
-                                                      "rejected"]},
-                                 "note": {"type": "string"},
-                                 "verification_audits": VERIFICATION_AUDITS}}},
+                                             "enum": ["confirmed", "rejected",
+                                                      "unresolved"]},
+                                 "note": _str("How you checked it. Required "
+                                              "and nonblank for unresolved: "
+                                              "explain the missing check or "
+                                              "inconclusive evidence."),
+                                 "verification_audits": VERIFICATION_AUDITS},
+                                 "required": ["finding", "verdict"]}},
             },
             "required": ["run_dir"],
         },
@@ -495,6 +503,9 @@ def tool_panel_verdict(a):
                                    "verdict": a.get("verdict"),
                                    "note": a.get("note", ""),
                                    "verification_audits": a.get("verification_audits")}]
+    # Check every reason before the first write, even when a bad item is last.
+    for item in items:
+        panel.validate_verdict(item.get("verdict"), item.get("note", ""))
     recorded = []
     for item in items:
         entry = panel.record_verdict(a["run_dir"], item.get("finding"),
@@ -502,15 +513,17 @@ def tool_panel_verdict(a):
                                      verification_audits=item.get("verification_audits"))
         recorded.append({"finding": entry["finding"],
                          "verdict": entry["verdict"],
+                         "note": entry["note"],
                          "seats": entry["seats"],
                          "lineages": entry["lineages"],
                          "verification_audits": [
                              {k: audit[k] for k in ("id", "seat", "assessment")}
                              for audit in entry.get("verification_audits", [])]})
     return {"run_dir": a["run_dir"], "recorded": recorded,
-            "note": ("Each seat's confirmed/rejected record is shown in "
-                     "panel_seats and next to its AA score in later "
-                     "summaries, for the model it ran.")}
+            "note": ("Each seat's confirmed/rejected ratio and separate "
+                     "unresolved count are shown in panel_seats and summaries, "
+                     "for the model it ran. This run's JSON/Markdown now show "
+                     "each finding's saved verification state and note.")}
 
 
 HANDLERS = {
