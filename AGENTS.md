@@ -99,7 +99,8 @@ never counted; same-seat/different-place/negation guards hold (`--no-merge`).
 A blockless answer gets one follow-up for its block (`--no-repair`). Implicit
 rosters skip lanes that failed on quota/login in 24 h (`--include-dead`).
 `--file` embeds text; binary/media paths attach by reference (never bytes).
-Cmd seats get one Retry-After retry if the remaining budget allows it.
+Cmd seats, and HTTP seats on a non-billing 429, get one Retry-After retry
+if it costs under half the remaining budget.
 Last outcomes: `$PANEL_RUNS/_seat-health.json`, surfaced in the roster.
 **Configured means CLI/key present, not successful live inference.**
 `panel_seats` and `--list-seats` share the wiring resolver; MCP rows include
