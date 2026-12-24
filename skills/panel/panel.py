@@ -57,6 +57,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import datetime
+import email.utils
 import errno
 import hashlib
 import json
@@ -644,7 +645,10 @@ def _http_response(req, streaming, deadline, read_timeout):
                     reason = ""
                 finally:
                     exc.close()
-                raise RuntimeError(f"{exc}: {reason}" if reason else str(exc))
+                err = RuntimeError(f"{exc}: {reason}" if reason else str(exc))
+                err.status = exc.code
+                err.retry_after = (exc.headers or {}).get("Retry-After")
+                raise err
             result.append((True, data))
         except Exception as exc:  # noqa: BLE001
             result.append((False, exc))
@@ -662,11 +666,39 @@ def _http_response(req, streaming, deadline, read_timeout):
     return value
 
 
+# A 429 that also says the account is out of money or not logged in will not
+# clear by waiting; a per-minute rate quota will.
+_NOT_TRANSIENT = re.compile(r"insufficient_quota|credit balance|out of credit|"
+                            r"add credits|billing|usage limit|out of usage|"
+                            r"arrearage|unauthori[sz]ed|invalid api key", re.I)
+
+
+def _http_throttle_delay(exc):
+    """Seconds an HTTP 429 explicitly asked us to wait (Retry-After as
+    delta-seconds or an HTTP date), or None when the hint is absent,
+    malformed, or the failure is billing/auth rather than a throttle."""
+    if getattr(exc, "status", None) != 429 or _NOT_TRANSIENT.search(str(exc)):
+        return None
+    value = (getattr(exc, "retry_after", None) or "").strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", value):
+        delay = float(value)
+        return delay if math.isfinite(delay) else None
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return max(0.0, (when - now).total_seconds())
+
+
 def http_seat(specs, prompt, repo, timeout):
     """POST to each spec in turn until one yields text. Seats degrade, never
     raise: one unreachable provider must not take the panel down."""
     last = "no http spec"
     keys = []
+    throttled = False  # one Retry-After wait per seat, across every spec
     deadline = time.monotonic() + timeout
     for spec in specs:
         if _STOPPING.is_set():
@@ -684,7 +716,9 @@ def http_seat(specs, prompt, repo, timeout):
         body = json.dumps(_subst(spec["body"], mapping)).encode()
         streaming = spec["body"].get("stream") is True
         data = None
-        for attempt in range(1, (STREAM_ATTEMPTS if streaming else 1) + 1):
+        # a non-streaming spec gets a second attempt only after a 429 wait;
+        # a throttle wait spends one of a stream's STREAM_ATTEMPTS
+        for attempt in range(1, (STREAM_ATTEMPTS if streaming else 2) + 1):
             if _STOPPING.is_set():
                 return NOT_STARTED, "panel is stopping; seat not started"
             remaining = deadline - time.monotonic()
@@ -702,6 +736,15 @@ def http_seat(specs, prompt, repo, timeout):
                 break
             except Exception as exc:  # noqa: BLE001
                 last = str(exc)
+                delay = _http_throttle_delay(exc)
+                # same rule as cmd seats: one wait, only when it costs less
+                # than half of what is left of the seat's budget
+                if (delay is not None and not throttled
+                        and delay < (deadline - time.monotonic()) / 2):
+                    throttled = True
+                    if _STOPPING.wait(delay):
+                        return NOT_STARTED, "panel is stopping; seat not started"
+                    continue
                 if streaming and _stalled(exc):
                     last = (f"stalled {STREAM_IDLE_TIMEOUT}s without a byte "
                             f"on attempt {attempt} of {STREAM_ATTEMPTS}")
