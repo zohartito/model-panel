@@ -1174,6 +1174,80 @@ class HttpSeatTests(unittest.TestCase):
         self.assertEqual(code, -3)
         self.assertEqual(calls, [2400])
 
+    def throttle(self, after, body=b"rate limited", code=429):
+        from io import BytesIO
+        headers = {} if after is None else {"Retry-After": after}
+        return panel.urllib.error.HTTPError("http://x", code, "Too Many",
+                                            headers, BytesIO(body))
+
+    def run_throttled(self, items, after_spec=None, timeout=5, stream=False):
+        calls = self.scripted_opener(items) if stream else []
+        if not stream:
+            opener, posts = self.fake_urlopen(items)
+            self.patch(lambda req, timeout=None: (calls.append(timeout),
+                                                   opener(req))[1])
+        spec = self.STREAM_SPEC if stream else {
+            "url": "http://x", "body": {}, "extract": ["response"]}
+        seat = panel.make_seat({"http": [spec] + (after_spec or [])})
+        return seat("P", "/r", timeout), calls
+
+    def test_a_429_with_retry_after_is_retried_once(self):
+        (code, out), calls = self.run_throttled(
+            [self.throttle("0"), {"response": "ok"}])
+        self.assertEqual((code, out, len(calls)), (0, "ok", 2))
+
+    def test_a_streaming_429_with_retry_after_is_retried(self):
+        (code, out), calls = self.run_throttled(
+            [self.throttle("0"), [{"choices": [{"delta": {"content": "s"}}]}]],
+            stream=True, timeout=2400)
+        self.assertEqual((code, out, len(calls)), (0, "s", 2))
+
+    def test_an_http_date_retry_after_is_honored(self):
+        (code, _), calls = self.run_throttled(
+            [self.throttle("Wed, 21 Oct 2015 07:28:00 GMT"), {"response": "ok"}])
+        self.assertEqual((code, len(calls)), (0, 2))
+
+    def test_repeated_429s_wait_once_per_seat_across_specs(self):
+        (code, out), calls = self.run_throttled(
+            [self.throttle("0")],
+            after_spec=[{"url": "http://y", "body": {}, "extract": ["r"]}])
+        self.assertEqual(code, -3)
+        self.assertIn("429", out)
+        self.assertEqual(len(calls), 3)  # spec 1 twice, spec 2 once
+
+    def test_no_throttle_retry_without_a_usable_transient_hint(self):
+        for err in (self.throttle(None), self.throttle("soon"),
+                    self.throttle("-1"), self.throttle("nan"),
+                    self.throttle("3"),  # more than half of a 5 s budget
+                    self.throttle("0", b'{"type":"insufficient_quota"}'),
+                    self.throttle("0", b"billing hard limit reached"),
+                    self.throttle("0", code=401), self.throttle("0", code=503)):
+            with self.subTest(after=err.headers, code=err.code):
+                (code, _), calls = self.run_throttled([err, {"response": "x"}])
+                self.assertEqual((code, len(calls)), (-3, 1))
+
+    def test_a_stop_during_the_wait_prevents_the_next_post(self):
+        from unittest.mock import patch
+        stopping = threading.Event()
+        err = self.throttle("1")
+
+        def opener(req, timeout=None):
+            calls.append(timeout)
+            stopping.set()
+            raise err
+        calls = []
+        self.patch(opener)
+        with patch.object(panel, "_STOPPING", stopping):
+            code, _ = panel.make_seat({"http": {
+                "url": "http://x", "body": {}, "extract": ["r"]}})("P", "/r", 60)
+        self.assertEqual((code, len(calls)), (panel.NOT_STARTED, 1))
+
+    def test_the_retry_fits_inside_the_remaining_budget(self):
+        (code, _), calls = self.run_throttled(
+            [self.throttle("1"), {"response": "ok"}], timeout=2.5)
+        self.assertEqual((code, len(calls)), (0, 2))
+        self.assertLessEqual(calls[1], 2)  # ceil(<1.5 s left), not 2.5
+
     def test_unconfigured_seat_is_reported_not_crashed(self):
         seat = panel.make_seat({"lineage": "x"})
         code, out = seat("P", "/r", 5)
@@ -1249,6 +1323,29 @@ class PersistenceTests(TempRunCase):
         self.assertIn("seat raised", (self.tmp / "boom.md").read_text())
         self.assertEqual(panel.seat_status(self.tmp, "ok"), (True, 0))
         self.assertEqual(panel.seat_status(self.tmp, "boom")[1], -5)
+
+    def test_a_throttled_http_seat_lands_and_needs_no_refill(self):
+        from io import BytesIO
+        from unittest.mock import patch
+        posts = []
+
+        def opener(req, timeout=None):
+            posts.append(req.full_url)
+            if len(posts) == 1:
+                raise panel.urllib.error.HTTPError(
+                    "http://x", 429, "Too Many", {"Retry-After": "0"},
+                    BytesIO(b"slow down"))
+            return BytesIO(json.dumps({"r": findings_block([])}).encode())
+        self.use_seats({"h": panel.make_seat(
+            {"http": {"url": "http://x", "body": {}, "extract": ["r"]}})})
+        meta = {"ts": "t", "mode": "task", "question": "q",
+                "planned": ["h"], "round": 1}
+        with patch.object(panel.urllib.request, "urlopen", side_effect=opener):
+            panel.execute(self.tmp, meta, ["h"], {"_default": "p"},
+                          self.tmp, 5, {})
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(panel.seat_status(self.tmp, "h"), (True, 0))
+        self.assertEqual(panel.collect_run(self.tmp, meta)["refill"], [])
 
     def test_serial_seats_run_after_the_fan_out(self):
         order = []

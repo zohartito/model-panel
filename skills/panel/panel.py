@@ -57,6 +57,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import datetime
+import email.utils
 import errno
 import hashlib
 import json
@@ -644,7 +645,10 @@ def _http_response(req, streaming, deadline, read_timeout):
                     reason = ""
                 finally:
                     exc.close()
-                raise RuntimeError(f"{exc}: {reason}" if reason else str(exc))
+                err = RuntimeError(f"{exc}: {reason}" if reason else str(exc))
+                err.status = exc.code
+                err.retry_after = (exc.headers or {}).get("Retry-After")
+                raise err
             result.append((True, data))
         except Exception as exc:  # noqa: BLE001
             result.append((False, exc))
@@ -662,11 +666,39 @@ def _http_response(req, streaming, deadline, read_timeout):
     return value
 
 
+# A 429 that also says the account is out of money or not logged in will not
+# clear by waiting; a per-minute rate quota will.
+_NOT_TRANSIENT = re.compile(r"insufficient_quota|credit balance|out of credit|"
+                            r"add credits|billing|usage limit|out of usage|"
+                            r"arrearage|unauthori[sz]ed|invalid api key", re.I)
+
+
+def _http_throttle_delay(exc):
+    """Seconds an HTTP 429 explicitly asked us to wait (Retry-After as
+    delta-seconds or an HTTP date), or None when the hint is absent,
+    malformed, or the failure is billing/auth rather than a throttle."""
+    if getattr(exc, "status", None) != 429 or _NOT_TRANSIENT.search(str(exc)):
+        return None
+    value = (getattr(exc, "retry_after", None) or "").strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", value):
+        delay = float(value)
+        return delay if math.isfinite(delay) else None
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return max(0.0, (when - now).total_seconds())
+
+
 def http_seat(specs, prompt, repo, timeout):
     """POST to each spec in turn until one yields text. Seats degrade, never
     raise: one unreachable provider must not take the panel down."""
     last = "no http spec"
     keys = []
+    throttled = False  # one Retry-After wait per seat, across every spec
     deadline = time.monotonic() + timeout
     for spec in specs:
         if _STOPPING.is_set():
@@ -684,7 +716,9 @@ def http_seat(specs, prompt, repo, timeout):
         body = json.dumps(_subst(spec["body"], mapping)).encode()
         streaming = spec["body"].get("stream") is True
         data = None
-        for attempt in range(1, (STREAM_ATTEMPTS if streaming else 1) + 1):
+        # a non-streaming spec gets a second attempt only after a 429 wait;
+        # a throttle wait spends one of a stream's STREAM_ATTEMPTS
+        for attempt in range(1, (STREAM_ATTEMPTS if streaming else 2) + 1):
             if _STOPPING.is_set():
                 return NOT_STARTED, "panel is stopping; seat not started"
             remaining = deadline - time.monotonic()
@@ -702,6 +736,15 @@ def http_seat(specs, prompt, repo, timeout):
                 break
             except Exception as exc:  # noqa: BLE001
                 last = str(exc)
+                delay = _http_throttle_delay(exc)
+                # same rule as cmd seats: one wait, only when it costs less
+                # than half of what is left of the seat's budget
+                if (delay is not None and not throttled
+                        and delay < (deadline - time.monotonic()) / 2):
+                    throttled = True
+                    if _STOPPING.wait(delay):
+                        return NOT_STARTED, "panel is stopping; seat not started"
+                    continue
                 if streaming and _stalled(exc):
                     last = (f"stalled {STREAM_IDLE_TIMEOUT}s without a byte "
                             f"on attempt {attempt} of {STREAM_ATTEMPTS}")
@@ -1299,6 +1342,13 @@ def _top_intelligence(seats, meta):
     return max(scores) if scores else None
 
 
+def _verification_label(cluster):
+    verification = cluster.get("verification") or {"state": "unreviewed"}
+    note = " ".join((verification.get("note") or "").split())
+    label = verification["state"] + (f": {note}" if note else "")
+    return label.replace("|", "\\|")
+
+
 def render_summary(outdir, meta, seat_results, clusters, no_vote,
                    registry=None, pending=None, merge_note=None,
                    contradictions=None):
@@ -1370,10 +1420,12 @@ def render_summary(outdir, meta, seat_results, clusters, no_vote,
         lines.append("Seats that share a lineage count once -- the Claude "
                      "seats together, both grok scaffolds together. "
                      "`lineages` is the number that matters; `+N likely` "
-                     "is the merge judge's proposal, NOT counted.")
+                     "is the merge judge's proposal, NOT counted. "
+                     "Verification is the saved check outcome, independent "
+                     "of agreement; unresolved is not a confirmed or rejected vote.")
         lines.append("")
-        lines.append("| id | lineages | severity | where | claim | seats | top AA |")
-        lines.append("| --- | ---: | --- | --- | --- | --- | ---: |")
+        lines.append("| id | lineages | severity | where | claim | seats | top AA | verification |")
+        lines.append("| --- | ---: | --- | --- | --- | --- | ---: | --- |")
         for c in clusters:
             claim = c["rep"]["claim"].replace("|", "\\|")
             top = _top_intelligence(c["seats"], meta)
@@ -1383,7 +1435,8 @@ def render_summary(outdir, meta, seat_results, clusters, no_vote,
             lines.append(f"| #{finding_id(c)} | {count} | {c['severity']} | "
                          f"{c['where']} | {claim} | "
                          f"{', '.join(c['seats'])} | "
-                         f"{'-' if top is None else top} |")
+                         f"{'-' if top is None else top} | "
+                         f"{_verification_label(c)} |")
         merged = [c for c in clusters if c.get("likely")]
         if merged:
             lines.append("")
@@ -1395,7 +1448,8 @@ def render_summary(outdir, meta, seat_results, clusters, no_vote,
                     lines.append(f"- #{finding_id(c)} ← #{finding_id(m)} "
                                  f"[{', '.join(m['lineages'])}] "
                                  f"{m['rep']['claim']} "
-                                 f"({', '.join(m['seats'])})")
+                                 f"({', '.join(m['seats'])}); verification: "
+                                 f"{_verification_label(m)}")
     else:
         lines.append("No machine-readable findings were emitted by any seat.")
     if merge_note and merge_note.get("status") in ("stale", "failed"):
@@ -1575,6 +1629,11 @@ def collect_run(outdir, meta, registry=None):
     reg = registry if registry is not None else REGISTRY
     seat_results, clusters, no_vote, pending = gather_run(outdir, meta, reg)
     assign_ids(clusters)
+    verdicts = _load_verdicts(outdir)
+    for c in clusters:
+        saved = verdicts.get(finding_id(c)) or {}
+        c["verification"] = {"state": saved.get("verdict", "unreviewed"),
+                             "note": saved.get("note", "")}
     links = contradiction_candidates(clusters, reg)
     rows, merge_note = apply_merge(clusters, _load_merge(outdir))
     # a row the judge moved under another keeps its id; name the visible row
@@ -1613,6 +1672,7 @@ def collect_run(outdir, meta, registry=None):
 
 def _finding_record(c, meta):
     return {"id": finding_id(c),
+            "verification": c.get("verification", {"state": "unreviewed", "note": ""}),
             "lineages": c["lineages"],
             # proposed by the merge judge, never counted in `lineages`
             "likely_lineages": c.get("likely_lineages", []),
@@ -2040,13 +2100,33 @@ def _verification_assessment(run_dir, audit):
         return "unknown"
 
 
+def validate_verdict(verdict, note=""):
+    """Validate before any writes, including earlier items in an MCP batch."""
+    if verdict not in ("confirmed", "rejected", "unresolved"):
+        raise ValueError("verdict must be confirmed, rejected or unresolved")
+    if verdict == "unresolved" and (not isinstance(note, str) or not note.strip()):
+        raise ValueError("unresolved requires a nonblank note explaining the "
+                         "missing check or inconclusive evidence")
+    if not isinstance(note, str):
+        raise ValueError("note must be a string")
+
+
+def _load_verdicts(outdir):
+    try:
+        data = json.loads((Path(outdir) / VERDICTS_FILE).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def record_verdict(run_dir, finding, verdict, note="", registry=None,
                    verification_audits=None):
-    """Record finding truth, optionally auditing individual verification claims.
+    """Save a check outcome: confirmed, rejected, or unresolved with a reason,
+    optionally auditing individual verification claims.
     Audits never change finding truth or credit another seat's verification.
-    Writes the existing run and cross-run ledgers; returns the entry."""
-    if verdict not in ("confirmed", "rejected"):
-        raise ValueError("verdict must be confirmed or rejected")
+    Unresolved records never count as confirmation or rejection.
+    Writes the run and cross-run ledgers and refreshes JSON/Markdown."""
+    validate_verdict(verdict, note)
     # one identity per run however the path is spelled (".", a symlink)
     run_dir = Path(run_dir).resolve()
     with open(run_dir / ".verdicts.lock", "a") as lock:
@@ -2058,19 +2138,13 @@ def record_verdict(run_dir, finding, verdict, note="", registry=None,
 def _record_verdict_locked(run_dir, finding, verdict, note, registry,
                            verification_audits):
     meta = json.loads((run_dir / RUN_META).read_text())
-    result = collect_run(run_dir, meta, registry)
+    _, clusters, _, _ = gather_run(run_dir, meta, registry)
+    assign_ids(clusters)
     fid = str(finding).lstrip("#")
-    hit = None
-    for row in result["findings"]:
-        if row["id"] == fid:
-            hit = row
-            break
-        for m in row["likely_merged"]:
-            if m["id"] == fid:  # a moved row is still its own seats' claim
-                hit = m
-                break
-        if hit:
-            break
+    # Look up the original row without writing outputs. A likely-merged row
+    # still belongs only to its own seats, never to the primary row's seats.
+    hit = next((_finding_record(c, meta) for c in clusters
+                if finding_id(c) == fid), None)
     if hit is None:
         raise ValueError(f"no finding #{fid} in {run_dir}; ids are in the "
                          f"first column of _summary.md")
@@ -2090,10 +2164,7 @@ def _record_verdict_locked(run_dir, finding, verdict, note, registry,
              "severity": hit.get("severity"), "mode": meta.get("mode"),
              "models": {s: models.get(s) for s in hit["seats"]}}
     path = run_dir / VERDICTS_FILE
-    try:
-        verdicts = json.loads(path.read_text())
-    except (OSError, ValueError):
-        verdicts = {}
+    verdicts = _load_verdicts(run_dir)
     previous = verdicts.get(fid, {}).get("verification_audits", [])
     merged = {a["id"]: a for a in previous}
     merged.update({a["id"]: a for a in audits})
@@ -2106,18 +2177,20 @@ def _record_verdict_locked(run_dir, finding, verdict, note, registry,
     _atomic_write(path, json.dumps(verdicts, indent=2))
     track = _runs_root() / TRACK_FILE
     track.parent.mkdir(parents=True, exist_ok=True)
-    # The caller holds the run lock through append so both ledgers agree
-    # on update order, including concurrent audits from different seats.
+    # The caller holds the run lock through append and refresh so both ledgers
+    # and the rendered summary agree on update order, including concurrent audits.
     with open(track, "a") as fh:
         _lock_file(fh)
         fh.write(json.dumps(entry) + "\n")
+    collect_run(run_dir, meta, registry)
     return entry
 
 
 def track_record(registry=None):
-    """Latest finding truth and independent verification-claim counts per seat.
-    Only supported/contradicted claims enter `verification.assessed`. Old pins
-    are historical (`prior`); legacy verdicts have no assessed claims."""
+    """Latest finding truth (including separate unresolved counts) and
+    independent verification-claim counts per seat. Only supported/contradicted
+    claims enter `verification.assessed`. Old pins are historical (`prior`);
+    legacy verdicts have no assessed claims."""
     reg = registry if registry is not None else REGISTRY
     latest, latest_audits = {}, {}
     try:
@@ -2137,13 +2210,14 @@ def track_record(registry=None):
     for e in latest.values():
         for seat in e.get("seats") or []:
             s = stats.setdefault(seat, {"confirmed": 0, "rejected": 0,
+                                        "unresolved": 0,
                                         "solo_confirmed": 0, "prior": 0})
             model = (e.get("models") or {}).get(seat)
             current = seat_identity(reg.get(seat, {}))
             if model and current and model != current:
                 s["prior"] += 1
                 continue
-            if e.get("verdict") in ("confirmed", "rejected"):
+            if e.get("verdict") in ("confirmed", "rejected", "unresolved"):
                 s[e["verdict"]] += 1
                 if e["verdict"] == "confirmed" and e.get("solo"):
                     s["solo_confirmed"] += 1
@@ -2168,13 +2242,19 @@ def track_record(registry=None):
 
 
 def track_label(seat, stats):
-    """Finding truth and claim audits are separate, explicitly scoped rates."""
+    """Finding truth (resolved ratio + separate unresolved count) and claim
+    audits are separate, explicitly scoped rates."""
     s = (stats or {}).get(seat)
     if not s:
         return "-"
     total = s["confirmed"] + s["rejected"]
-    solo = f", {s['solo_confirmed']} solo" if s["solo_confirmed"] else ""
-    truth = f"{s['confirmed']}/{total} confirmed{solo}" if total else "-"
+    unresolved = f"{s['unresolved']} unresolved" if s.get("unresolved") else ""
+    if total:
+        solo = f", {s['solo_confirmed']} solo" if s["solo_confirmed"] else ""
+        truth = f"{s['confirmed']}/{total} confirmed{solo}" + (
+            f", {unresolved}" if unresolved else "")
+    else:
+        truth = unresolved or "-"
     counts = s.get("verification", {})
     assessed = counts.get("assessed", 0)
     audit = (f"{counts['contradicted']}/{assessed} audited contradictions"
@@ -2714,11 +2794,13 @@ def build_parser():
                          "one-lineage high finding, too few lineages, or a "
                          "split verdict")
     ap.add_argument("--verdict", dest="verdict_dir",
-                    help="run dir whose finding you reproduced; with "
-                         "--finding ID --mark confirmed|rejected")
+                    help="run dir whose finding you checked; with "
+                         "--finding ID --mark confirmed|rejected|unresolved")
     ap.add_argument("--finding", help="finding id from _summary.md (#abc123)")
-    ap.add_argument("--mark", choices=("confirmed", "rejected"))
-    ap.add_argument("--note", default="", help="with --verdict: why")
+    ap.add_argument("--mark", choices=("confirmed", "rejected", "unresolved"))
+    ap.add_argument("--note", default="", help="with --verdict: how you checked; "
+                    "unresolved requires a nonblank reason for the missing "
+                    "check or inconclusive evidence")
     ap.add_argument("--verification-audits", type=Path,
                     help="with --verdict: JSON file of per-seat verification "
                          "claim audits (quote/span, hashes, evidence, rationale)")
@@ -2763,7 +2845,7 @@ def _main(argv=None):
     if args.verdict_dir:
         if not (args.finding and args.mark):
             raise SystemExit("--verdict needs --finding <id> and "
-                             "--mark confirmed|rejected")
+                             "--mark confirmed|rejected|unresolved")
         try:
             audits = (json.loads(args.verification_audits.read_text(encoding="utf-8"))
                       if args.verification_audits else None)
@@ -2998,9 +3080,9 @@ def _main(argv=None):
               f"before acting.")
         print(f"Refill any seat that failed with: python3 "
               f"{Path(__file__).name} --resume {outdir}")
-        print(f"After reproducing a finding, record it: python3 "
+        print(f"After checking a finding, record it: python3 "
               f"{Path(__file__).name} --verdict {outdir} --finding <id> "
-              f"--mark confirmed|rejected")
+              f"--mark confirmed|rejected|unresolved")
     return 0
 
 
