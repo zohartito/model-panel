@@ -603,7 +603,7 @@ def _stalled(exc):
 def _read_sse(resp, deadline):
     """Fold an OpenAI-style event stream into the non-streaming response
     shape, so the spec's extract paths work unchanged."""
-    content, reasoning = [], []
+    content, reasoning, usage = [], [], {}
     for raw in resp:
         if time.monotonic() > deadline:
             raise RuntimeError("seat budget ran out mid-stream")
@@ -616,12 +616,18 @@ def _read_sse(resp, deadline):
         event = json.loads(payload)
         if event.get("error"):
             raise RuntimeError(f"stream error: {event['error']}")
+        # usage counts are cumulative when a provider repeats them: keep the
+        # last report, never a sum of reports
+        for field in ("usage", "eval_count"):
+            if event.get(field) is not None:
+                usage[field] = event[field]
         for choice in event.get("choices") or []:
             delta = choice.get("delta") or {}
             content.append(delta.get("content") or "")
             reasoning.append(delta.get("reasoning_content") or "")
     return {"choices": [{"message": {"content": "".join(content),
-                                     "reasoning_content": "".join(reasoning)}}]}
+                                     "reasoning_content": "".join(reasoning)}}],
+            **usage}
 
 
 def _http_response(req, streaming, deadline, read_timeout):
@@ -693,14 +699,121 @@ def _http_throttle_delay(exc):
     return max(0.0, (when - now).total_seconds())
 
 
+# ----------------------------------------------------------- token ledger
+# Every generated token a run paid for -- initial answers, repair follow-ups,
+# the merge judge, and every retry or fallback attempt -- so methods can be
+# compared at equal measured cost. One record per transport attempt in
+# _tokens.json; a call with no reported count makes the totals incomplete,
+# never zero. Calls outside a run (no scope) record nothing anywhere.
+TOKENS_FILE = "_tokens.json"
+_LEDGER_LOCK = threading.Lock()
+_LEDGER_SCOPE = threading.local()
+
+
+def _count(value):
+    return (value if isinstance(value, int) and not isinstance(value, bool)
+            and value >= 0 else None)
+
+
+def _usage_of(data):
+    """(generated tokens, provenance field) a response reports, or
+    (None, None). Top-level counts only: reasoning_tokens breakdowns are
+    already inside completion_tokens/output_tokens and are never added."""
+    if not isinstance(data, dict):
+        return None, None
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    for field in ("completion_tokens", "output_tokens"):  # Chat, Responses
+        if _count(usage.get(field)) is not None:
+            return usage[field], f"usage.{field}"
+    if _count(data.get("eval_count")) is not None:  # Ollama
+        return data["eval_count"], "eval_count"
+    return None, None
+
+
+def load_ledger(outdir):
+    try:
+        data = json.loads((Path(outdir) / TOKENS_FILE).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def ledger_totals(attempts):
+    """Sums of known counts; complete only when every attempt reported."""
+    total, by = {"generated_tokens": 0, "unreported_attempts": 0,
+                 "attempts": len(attempts)}, {}
+    for a in attempts:
+        for key in ("phase", "seat"):
+            row = by.setdefault(key, {}).setdefault(
+                a.get(key), {"generated_tokens": 0, "complete": True})
+            if a.get("tokens") is None:
+                row["complete"] = False
+            else:
+                row["generated_tokens"] += a["tokens"]
+        if a.get("tokens") is None:
+            total["unreported_attempts"] += 1
+        else:
+            total["generated_tokens"] += a["tokens"]
+    total["complete"] = bool(attempts) and not total["unreported_attempts"]
+    total["by_phase"], total["by_seat"] = by.get("phase", {}), by.get("seat", {})
+    return total
+
+
+def _ledger_add(**fields):
+    ctx = getattr(_LEDGER_SCOPE, "ctx", None)
+    if ctx is None:
+        return
+    ctx["attempts"] += 1
+    record = {k: ctx[k] for k in ("seat", "model", "phase", "invocation")}
+    record.update(fields, pid=os.getpid(),
+                  ts=datetime.datetime.now().isoformat(timespec="seconds"))
+    with _LEDGER_LOCK:  # one run's seats write from parallel threads
+        attempts = load_ledger(ctx["outdir"]).get("attempts") or []
+        attempts.append(record)
+        try:  # accounting must never cost a seat its answer
+            _atomic_write(ctx["outdir"] / TOKENS_FILE, json.dumps(
+                {"attempts": attempts, "totals": ledger_totals(attempts)},
+                indent=2))
+        except OSError as exc:
+            print(f"[tokens] ledger not written: {exc}", flush=True)
+
+
+@contextlib.contextmanager
+def _ledger_scope(outdir, seat, phase, model=None):
+    """Attribute the seat calls made inside to (seat, model, phase, one
+    invocation id). A call that recorded no transport attempt of its own
+    (a CLI, a custom callable) leaves one unreported record, unless it never
+    started. Set ctx["code"] to the call's exit code. Without an outdir it
+    joins the run execute set as this thread's home for the same seat."""
+    home = getattr(_LEDGER_SCOPE, "home", None)
+    if outdir is None and home and home[1] == seat:
+        outdir, model = home[0], model or home[2]
+    prev = getattr(_LEDGER_SCOPE, "ctx", None)
+    ctx = None if outdir is None else {
+        "outdir": Path(outdir), "seat": seat, "model": model, "phase": phase,
+        "invocation": uuid.uuid4().hex[:12], "attempts": 0, "reports": False}
+    _LEDGER_SCOPE.ctx = ctx
+    try:
+        yield ctx if ctx is not None else {}
+    finally:
+        if (ctx is not None and not ctx["attempts"] and not ctx["reports"]
+                and ctx.get("code") != NOT_STARTED):
+            _ledger_add(transport="opaque", attempt=1, status="unreported",
+                        tokens=None, field=None)
+        _LEDGER_SCOPE.ctx = prev
+
+
 def http_seat(specs, prompt, repo, timeout):
     """POST to each spec in turn until one yields text. Seats degrade, never
     raise: one unreachable provider must not take the panel down."""
+    ctx = getattr(_LEDGER_SCOPE, "ctx", None)
+    if ctx is not None:  # attempts below are its whole record
+        ctx["reports"] = True
     last = "no http spec"
     keys = []
     throttled = False  # one Retry-After wait per seat, across every spec
     deadline = time.monotonic() + timeout
-    for spec in specs:
+    for route, spec in enumerate(specs):
         if _STOPPING.is_set():
             return NOT_STARTED, "panel is stopping; seat not started"
         key, err = load_key(spec.get("key_from"))
@@ -733,9 +846,22 @@ def http_seat(specs, prompt, repo, timeout):
                 read_timeout = min(timeout, math.ceil(remaining),
                                    STREAM_IDLE_TIMEOUT if streaming else timeout)
                 data = _http_response(req, streaming, deadline, read_timeout)
+                tokens, field = _usage_of(data)
+                _ledger_add(transport="http", route=route, attempt=attempt,
+                            status="ok", tokens=tokens, field=field,
+                            route_model=spec["body"].get("model"))
                 break
             except Exception as exc:  # noqa: BLE001
                 last = str(exc)
+                # an HTTP status arrives before any body: the provider
+                # refused the request and generated nothing. A stall, cut
+                # stream or timeout may have generated unseen tokens.
+                refused = isinstance(getattr(exc, "status", None), int)
+                _ledger_add(transport="http", route=route, attempt=attempt,
+                            status=f"http {exc.status}" if refused else "error",
+                            tokens=0 if refused else None,
+                            field="refused before generation" if refused
+                            else None, route_model=spec["body"].get("model"))
                 delay = _http_throttle_delay(exc)
                 # same rule as cmd seats: one wait, only when it costs less
                 # than half of what is left of the seat's budget
@@ -1665,6 +1791,9 @@ def collect_run(outdir, meta, registry=None):
         "findings": [_finding_record(c, meta) for c in rows],
         # lexical hints for the caller to verify, never a verdict
         "contradiction_candidates": links,
+        # generated tokens from _tokens.json; read only, so a poll never
+        # changes them. None before any seat call was recorded.
+        "tokens": load_ledger(outdir).get("totals"),
     }
     _atomic_write(outdir / "_result.json", json.dumps(result, indent=2))
     return result
@@ -1906,11 +2035,14 @@ def semantic_merge(outdir, meta, registry, repo):
               "model": pinned_model(registry.get(judge, {})),
               "ts": datetime.datetime.now().isoformat(timespec="seconds"),
               "items": len(items)}
-    try:
-        code, out = PANEL[judge](prompt, repo,
-                                 int(MERGE_CONFIG.get("timeout", 600)))
-    except Exception as exc:  # noqa: BLE001 - no merge is a fine outcome
-        code, out = -5, f"judge raised: {exc!r}"
+    with _ledger_scope(outdir, judge, "merge",
+                       seat_identity(registry.get(judge, {}))) as ledger:
+        try:
+            code, out = PANEL[judge](prompt, repo,
+                                     int(MERGE_CONFIG.get("timeout", 600)))
+        except Exception as exc:  # noqa: BLE001 - no merge is a fine outcome
+            code, out = -5, f"judge raised: {exc!r}"
+        ledger["code"] = code
     groups = _parse_groups(out, len(items)) if code == 0 else None
     if groups is None:
         record.update(status="failed", groups=[],
@@ -2507,13 +2639,16 @@ def default_out(repo):
 
 def repair_block(name, answer, repo, timeout, unit):
     """The answer plus a recovered findings block, or the answer unchanged
-    when the follow-up fails. The original answer is never rewritten."""
+    when the follow-up fails. The original answer is never rewritten.
+    Inside execute its tokens land in the run's ledger as phase repair."""
     prompt = REPAIR_TEMPLATE.format(unit=unit,
                                     answer=answer[-REPAIR_MAX_CHARS:])
-    try:
-        code, out = PANEL[name](prompt, repo, min(timeout, REPAIR_TIMEOUT))
-    except Exception:  # noqa: BLE001 - a failed repair leaves a no vote
-        return answer
+    with _ledger_scope(None, name, "repair") as ledger:
+        try:
+            code, out = PANEL[name](prompt, repo, min(timeout, REPAIR_TIMEOUT))
+        except Exception:  # noqa: BLE001 - a failed repair leaves a no vote
+            return answer
+        ledger["code"] = code
     findings, ok = parse_findings(out) if code == 0 else ([], False)
     if not ok:
         return answer
@@ -2569,12 +2704,15 @@ def execute(outdir, meta, names, prompts, repo, timeout, registry):
         """Ask one seat and persist its answer HERE, in the worker, the
         moment it lands: a stop signal must never find an answer that had
         returned but was still waiting for the main thread to write it."""
+        model = seat_identity(registry.get(name, {}))
         with _tracked_call():
-            try:
-                code, out = PANEL[name](prompts.get(name, prompts["_default"]),
-                                        repo, timeout)
-            except Exception as exc:  # noqa: BLE001 - one seat never kills a run
-                code, out = -5, f"seat raised: {exc!r}"
+            with _ledger_scope(outdir, name, "initial", model) as ledger:
+                try:
+                    code, out = PANEL[name](
+                        prompts.get(name, prompts["_default"]), repo, timeout)
+                except Exception as exc:  # noqa: BLE001 - one seat never kills a run
+                    code, out = -5, f"seat raised: {exc!r}"
+                ledger["code"] = code
             if code == NOT_STARTED:  # panel stopping: still owed, resumable
                 return code, out
             if (repair and code == 0 and out.strip()
@@ -2584,7 +2722,11 @@ def execute(outdir, meta, names, prompts, repo, timeout, registry):
                 # complete while its repair call is out
                 _atomic_write(outdir / f"{name}.md",
                               f"# {name} (exit {code}, repairing)\n\n{out}\n")
-                out = repair_block(name, out, repo, timeout, unit)
+                _LEDGER_SCOPE.home = (outdir, name, model)
+                try:
+                    out = repair_block(name, out, repo, timeout, unit)
+                finally:
+                    _LEDGER_SCOPE.home = None
             _atomic_write(outdir / f"{name}.md",
                           f"# {name} (exit {code})\n\n{out}\n")
             record_seat_health(name, code, out)

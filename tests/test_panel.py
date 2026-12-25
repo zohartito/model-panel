@@ -1133,10 +1133,46 @@ class HttpSeatTests(unittest.TestCase):
             {"choices": [{"delta": {"content": "32"}}]},
             {"choices": [{"delta": {"content": "3"}}]},
             {"choices": [], "usage": {"completion_tokens": 3}}]])
-        code, out = panel.http_seat([self.STREAM_SPEC], "P", "/r", 2400)
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        with panel._ledger_scope(tmp, "s", "initial", "m"):
+            code, out = panel.http_seat([self.STREAM_SPEC], "P", "/r", 2400)
         self.assertEqual((code, out), (0, "323"))
         # read with the idle timeout, not the whole 40-minute budget
         self.assertEqual(calls, [panel.STREAM_IDLE_TIMEOUT])
+        [rec] = panel.load_ledger(tmp)["attempts"]
+        self.assertEqual((rec["tokens"], rec["field"]),
+                         (3, "usage.completion_tokens"))
+        # outside a run the same call records nothing, anywhere
+        before = sorted(os.listdir(tmp)), sorted(os.listdir("."))
+        panel.http_seat([self.STREAM_SPEC], "P", "/r", 2400)
+        self.assertEqual((sorted(os.listdir(tmp)), sorted(os.listdir("."))),
+                         before)
+
+    def test_cumulative_stream_usage_is_not_summed(self):
+        self.scripted_opener([[
+            {"choices": [{"delta": {"content": "a"}}],
+             "usage": {"completion_tokens": 2}},
+            {"choices": [{"delta": {"content": "b"}}],
+             "usage": {"completion_tokens": 5,
+                       "completion_tokens_details": {"reasoning_tokens": 4}}}]])
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        with panel._ledger_scope(tmp, "s", "initial"):
+            self.assertEqual(panel.http_seat([self.STREAM_SPEC], "P", "/r",
+                                             2400), (0, "ab"))
+        self.assertEqual(panel.load_ledger(tmp)["totals"]["generated_tokens"],
+                         5)
+
+    def test_usage_fields_and_their_provenance(self):
+        self.assertEqual(panel._usage_of({"usage": {
+            "output_tokens": 13, "output_tokens_details":
+            {"reasoning_tokens": 9}}}), (13, "usage.output_tokens"))
+        self.assertEqual(panel._usage_of({"eval_count": 11}),
+                         (11, "eval_count"))
+        self.assertEqual(panel._usage_of({"response": "x"}), (None, None))
+        self.assertEqual(panel._usage_of({"usage": {"completion_tokens":
+                                                    True}}), (None, None))
 
     def test_a_stalled_stream_is_retried(self):
         # run 20261028_114718: the request was accepted and never
@@ -1278,6 +1314,141 @@ class TempRunCase(unittest.TestCase):
     def use_seats(self, seats):
         panel.PANEL.clear()
         panel.PANEL.update(seats)
+
+
+class TokenLedgerTests(TempRunCase):
+    """Generated tokens per attempt, across initial, repair and merge calls,
+    through the real execute/repair_block/semantic_merge/http_seat path."""
+
+    def chat(self, text, **extra):
+        return {"choices": [{"message": {"content": text}}], **extra}
+
+    def wire(self, replies):
+        """http seats on fake URLs; replies[url] is a list consumed in order
+        (an Exception item is raised)."""
+        from io import BytesIO
+
+        class Resp:
+            def __init__(self, body):
+                self._body = json.dumps(body).encode()
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener(req, timeout=None):
+            item = replies[req.full_url].pop(0)
+            if item == "refuse":
+                raise panel.urllib.error.HTTPError(
+                    req.full_url, 503, "busy", {}, BytesIO(b"busy"))
+            if isinstance(item, Exception):
+                raise item
+            if callable(item):
+                item = item(json.loads(req.data)["p"])
+            return Resp(item)
+        real = panel.urllib.request.urlopen
+        panel.urllib.request.urlopen = opener
+        self.addCleanup(lambda: setattr(panel.urllib.request, "urlopen", real))
+
+    def route(self, url, model):
+        return {"url": url, "body": {"model": model, "p": "{prompt}"},
+                "extract": ["choices[0].message.content"]}
+
+    def run_seats(self, registry, names):
+        meta = {"planned": names, "mode": panel.TASK_MODE, "repair": True,
+                "ts": "t", "repo": str(self.tmp)}
+        panel.PANEL.clear()
+        panel.PANEL.update({n: panel.make_seat(e) for n, e in registry.items()})
+        panel.execute(self.tmp, meta, names, {"_default": "q"}, self.tmp, 60,
+                      registry)
+        return meta
+
+    def test_initial_repair_and_merge_each_count_once(self):
+        registry = {
+            "a": {"lineage": "x", "http": self.route("http://a", "m-a")},
+            "b": {"lineage": "y", "http": [self.route("http://b1", "m-b1"),
+                                           self.route("http://b2", "m-b2")]},
+            "j": {"lineage": "z", "http": self.route("http://j", "m-j")}}
+        self.wire({
+            "http://a": [
+                self.chat("prose only: the retry loop never backs off",
+                          usage={"completion_tokens": 5,
+                                 "completion_tokens_details":
+                                 {"reasoning_tokens": 4}}),
+                lambda p: self.chat(findings_block([{
+                    "file": "net.py", "line": 9, "severity": "high",
+                    "claim": "the retry loop never backs off"}]),
+                    usage={"completion_tokens": 7})],
+            "http://b1": ["refuse"],
+            "http://b2": [self.chat(findings_block([{
+                "file": "cache.py", "line": 3, "severity": "low",
+                "claim": "the cache key ignores the locale"}]),
+                usage={"output_tokens": 13,
+                       "output_tokens_details": {"reasoning_tokens": 9}})],
+            "http://j": [self.chat('{"groups": []}', eval_count=11)]})
+        meta = self.run_seats(registry, ["a", "b"])
+        with patch_merge({"judge": "j"}):
+            self.assertEqual(panel.semantic_merge(self.tmp, meta, registry,
+                                                  self.tmp)["status"],
+                             "applied")
+        ledger = panel.load_ledger(self.tmp)
+        totals = ledger["totals"]
+        self.assertEqual(totals["generated_tokens"], 5 + 7 + 0 + 13 + 11)
+        self.assertTrue(totals["complete"])
+        self.assertEqual({p: r["generated_tokens"]
+                          for p, r in totals["by_phase"].items()},
+                         {"initial": 18, "repair": 7, "merge": 11})
+        refused = [a for a in ledger["attempts"] if a["route"] == 0
+                   and a["seat"] == "b"]
+        self.assertEqual(refused[0]["status"], "http 503")
+        # repair is its own invocation of the same seat and model
+        a_calls = [a for a in ledger["attempts"] if a["seat"] == "a"]
+        self.assertEqual(len({a["invocation"] for a in a_calls}), 2)
+        self.assertEqual({a["model"] for a in a_calls}, {"m-a"})
+        # polling reads the ledger and never changes it
+        raw = (self.tmp / panel.TOKENS_FILE).read_bytes()
+        first = panel.collect_run(self.tmp, meta, registry)
+        second = panel.collect_run(self.tmp, meta, registry)
+        self.assertEqual(first["tokens"], totals)
+        self.assertEqual(second["tokens"], totals)
+        self.assertEqual((self.tmp / panel.TOKENS_FILE).read_bytes(), raw)
+        # answer text and lineage counts are untouched by the accounting
+        self.assertEqual(sorted(first["no_vote"]), [])
+        self.assertEqual(sorted(f["lineages"][0] for f in first["findings"]),
+                         ["x", "y"])
+
+    def test_failed_attempts_survive_resume_and_keep_totals_incomplete(self):
+        registry = {"c": {"lineage": "x", "http": self.route("http://c", "m")}}
+        self.wire({"http://c": [
+            panel.urllib.error.URLError(TimeoutError("timed out")),
+            self.chat(findings_block([]), usage={"completion_tokens": 4})]})
+        self.run_seats(registry, ["c"])
+        self.assertFalse(panel.load_ledger(self.tmp)["totals"]["complete"])
+        self.run_seats(registry, ["c"])  # the resume refills the failed seat
+        ledger = panel.load_ledger(self.tmp)
+        self.assertEqual([a["tokens"] for a in ledger["attempts"]], [None, 4])
+        self.assertEqual(ledger["totals"]["generated_tokens"], 4)
+        self.assertEqual(ledger["totals"]["unreported_attempts"], 1)
+        self.assertFalse(ledger["totals"]["complete"])
+
+    def test_an_opaque_cli_call_is_incomplete_never_zero(self):
+        self.use_seats({"cli": lambda p, r, t: (0, findings_block([]))})
+        meta = {"planned": ["cli"], "mode": panel.TASK_MODE}
+        panel.execute(self.tmp, meta, ["cli"], {"_default": "q"}, self.tmp,
+                      60, {"cli": {"lineage": "x"}})
+        totals = panel.load_ledger(self.tmp)["totals"]
+        self.assertEqual((totals["attempts"], totals["unreported_attempts"],
+                          totals["complete"]), (1, 1, False))
+
+
+def patch_merge(config):
+    from unittest.mock import patch
+    return patch.object(panel, "MERGE_CONFIG", config)
 
 
 class PersistenceTests(TempRunCase):

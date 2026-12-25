@@ -88,7 +88,11 @@ USAGE.md for the schema. Offline coverage: `tests/test_verification_audits.py`.
 
 Answers save as they land. Refill failed/missing seats without repaying successes:
 `python3 "$PANEL" --resume last --repo /path/to/repo`.
-Runs contain `<seat>.md`, `prompt.md`, `run.json`, `_summary.md`, `_result.json`.
+Runs contain `<seat>.md`, `prompt.md`, `run.json`, `_summary.md`, `_result.json`,
+`_tokens.json`: one generated-token record per HTTP attempt (seat, model, phase
+initial/repair/merge, invocation, route, attempt, provenance field), kept across
+resume; `_result.json` `tokens` holds the totals. No count (CLI, cut stream)
+means `complete: false`, never zero; a refused HTTP status counts 0.
 Read the summary/result first. Do not ingest every seat file: delegate a full
 read to a subagent or second model using `prompts/synthesize.md` if needed.
 
