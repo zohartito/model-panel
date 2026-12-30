@@ -115,9 +115,11 @@ judge; `--allow-unknown SEAT` (repeatable) allows only that unknown route with
 a warning. This policy persists on resume. Free/local routes use `unknown`
 because the billing vocabulary has no free/local category. Account overages
 are not checked. `--estimate` reads `$PANEL_RUNS` (default `~/panel-runs`),
-creates nothing, and needs no task. It reports nearest-rank P50/P95 elapsed
-minutes from local run timestamps to answer mtimes, including failures;
-mismatched folders and mtimes outside 0..timeout+60s are ignored. History can
+creates nothing, and needs no task. It reports nearest-rank P50/P95 minutes,
+including failures: run.json `seat_timings[seat]` (started/ended, call_s,
+repair_s, code, model; saved as each seat lands, resume overwrites re-run
+seats) gives call_s + repair_s; legacy runs fall back to run ts → answer
+mtime, ignoring mismatched folders and mtimes outside 0..timeout+60s. History can
 span model versions and edited files. `--include-dead` previews the full
 selected roster. Estimates cover new plans, not `--resume`/`--grade`/`--verdict`.
 

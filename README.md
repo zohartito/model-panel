@@ -159,8 +159,11 @@ its explicit unknown exceptions persist on resume; known metered/credit routes
 cannot be allowed with `--allow-unknown`.
 
 Timing history comes from `$PANEL_RUNS/*/*/run.json` (default `~/panel-runs`).
-The estimator checks the local `ts` against the folder name, then measures
-elapsed time to each planned seat's answer-file mtime. It excludes missing or
+The estimator checks the local `ts` against the folder name. A run that
+recorded `seat_timings` supplies each seat's measured `call_s + repair_s`
+(written to run.json as the seat lands; a resume overwrites only the seats it
+re-runs). Older runs fall back to elapsed time from `ts` to each planned
+seat's answer-file mtime. That fallback excludes missing or
 invalid records, negative durations and files written more than 60 seconds
 after the recorded timeout. The one-minute allowance covers cleanup/write
 overhead. P50/P95 use nearest rank: sorted sample at `ceil(percentile * n)`;
@@ -168,8 +171,8 @@ zero samples prints `no history`. Failures are included. The sample count is
 usable observations, not all runs that selected the seat.
 
 These are approximate completion times across tasks and model versions;
-queueing, retries, repairs and edits affect mtimes. Late resumes are excluded,
-but an earlier rewrite is indistinguishable from an original completion.
+queueing, retries, repairs and edits affect legacy mtimes. Late legacy resumes
+are excluded, but an earlier rewrite is indistinguishable from an original completion.
 The slowest observed P95 is not a whole-run deadline, especially with serial
 or escalation seats. Conditional escalation seats appear in the table; the
 merge judge is disclosed separately. As with a real plan, recently failed
