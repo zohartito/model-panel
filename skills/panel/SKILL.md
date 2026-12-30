@@ -81,9 +81,10 @@ Useful flags: `--seats codex,kimi` (only these), `--skip grok` (all but these),
 `--round N`, `--no-residuals`, `--json`, `--list-seats`.
 
 Preview a new plan with `--estimate`: billing route, usable history count,
-and nearest-rank P50/P95 elapsed minutes per seat. This launches nothing,
-creates no run folder, and needs no task. History uses `$PANEL_RUNS` and
-excludes answer mtimes later than timeout + 60 seconds; failures count too.
+and nearest-rank P50/P95 minutes per seat. This launches nothing,
+creates no run folder, and needs no task. History uses `$PANEL_RUNS`: the
+seat's recorded call + repair time, or for older runs the elapsed time to the
+answer mtime, excluding mtimes later than timeout + 60 seconds; failures count too.
 Use `--no-metered` to exclude metered, credit and unknown routes, including
 escalation and the merge judge. An unknown route requires an explicit,
 repeatable `--allow-unknown SEAT` and prints a warning. Free/local routes

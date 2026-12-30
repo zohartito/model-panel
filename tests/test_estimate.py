@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -146,6 +147,111 @@ class EstimateTests(TempRunCase):
                 self.assertEqual(panel.stats_for("subscriber", self.history)["p50"], 3.0)
         finally:
             time.tzset()
+
+    def test_recorded_seat_time_beats_mtime_and_legacy_runs_fall_back(self):
+        # Recorded: 1, 2(+1 repair)=3, 5 min. A resumed recording keeps its
+        # sample although its mtime is days late; mtime alone would drop it.
+        for i, (call, repair) in enumerate(((60, 0), (120, 60), (300, 0))):
+            timing = {"call_s": call, "repair_s": repair, "code": 0}
+            self.sample(1800, repo=f"timed-{i}",
+                        seat_timings={"subscriber": timing})
+        self.sample(10 ** 6, repo="resumed",
+                    seat_timings={"subscriber": {"call_s": 240, "repair_s": 0}})
+        # legacy (and malformed recordings) use the mtime gap: 2, 6, 7 min
+        self.sample(120, repo="legacy-1")
+        self.sample(360, repo="legacy-2", seat_timings=[])
+        self.sample(420, repo="legacy-3",
+                    seat_timings={"subscriber": {"call_s": "slow"}})
+        self.sample(10 ** 6, repo="legacy-late")
+        # samples 1,2,3,4,5,6,7 -> P50 rank 4, P95 rank 7
+        self.assertEqual(panel.stats_for("subscriber", self.history),
+                         {"n": 7, "p50": 4.0, "p95": 7.0})
+
+    def test_execute_records_each_seat_timing_in_run_json(self):
+        def boom(p, r, t):
+            raise RuntimeError("seat failed")
+        answers = {"blockless": ["prose only", findings_block([])]}
+        self.use_seats({
+            "ok": lambda p, r, t: (0, findings_block([])),
+            "failing": lambda p, r, t: (3, "not logged in"),
+            "boom": boom,
+            "blockless": lambda p, r, t: (0, answers["blockless"].pop(0)),
+        })
+        names = ["ok", "failing", "boom", "blockless"]
+        registry = {"ok": {"cmd": {"argv": ["ok-cli", "--model", "ok-1"]}}}
+        meta = {"ts": "t", "mode": "task", "question": "q", "planned": names,
+                "round": 1, "seat_timings": {"kept": {"call_s": 9.0}}}
+        before = time.time()
+        panel.execute(self.tmp, meta, names, {"_default": "p"}, self.tmp, 5,
+                      registry)
+        saved = json.loads((self.tmp / "run.json").read_text())["seat_timings"]
+        self.assertEqual(saved["kept"], {"call_s": 9.0})  # not re-run: kept
+        self.assertEqual({n: saved[n]["code"] for n in names},
+                         {"ok": 0, "failing": 3, "boom": -5, "blockless": 0})
+        self.assertEqual(saved["ok"]["model"], panel.seat_identity(registry["ok"]))
+        for name in names:
+            t = saved[name]
+            self.assertEqual(set(t), {"started", "ended", "call_s", "repair_s",
+                                      "code", "model"})
+            self.assertLessEqual(before - 1, t["started"])
+            self.assertLessEqual(t["started"], t["ended"])
+            self.assertGreaterEqual(t["call_s"], 0)
+        self.assertEqual(answers["blockless"], [])  # repair call was made
+        self.assertIn(panel.REPAIR_MARK, (self.tmp / "blockless.md").read_text())
+
+    def test_a_finished_seat_timing_is_on_disk_before_the_run_ends(self):
+        gate = threading.Event()
+        self.use_seats({"slow": lambda p, r, t: (gate.wait(10), (0, "x"))[1],
+                        "fast": lambda p, r, t: (0, findings_block([]))})
+        meta = {"ts": "t", "mode": "task", "question": "q", "round": 1,
+                "planned": ["slow", "fast"], "repair": False}
+        thread = threading.Thread(target=panel.execute, args=(
+            self.tmp, meta, ["slow", "fast"], {"_default": "p"}, self.tmp, 5, {}))
+        thread.start()
+        try:
+            saved = {}
+            for _ in range(100):
+                try:
+                    saved = json.loads((self.tmp / "run.json").read_text())
+                except (OSError, ValueError):
+                    pass
+                if "fast" in saved.get("seat_timings", {}):
+                    break
+                threading.Event().wait(0.05)
+            self.assertIn("fast", saved.get("seat_timings", {}))
+            self.assertNotIn("slow", saved["seat_timings"])
+            self.assertFalse(saved["completed"])
+        finally:
+            gate.set()
+            thread.join(15)
+
+    def test_a_locked_run_json_as_a_seat_lands_does_not_abort_the_run(self):
+        # On Windows os.replace fails while a status poll holds run.json open.
+        # A parallel seat's timing write hitting that must not skip the serial
+        # seat or leave the run incomplete.
+        real_write, held = panel._atomic_write, threading.Event()
+
+        def write(path, text):
+            if Path(path).name == panel.RUN_META and held.is_set():
+                held.clear()
+                raise PermissionError(13, "Access is denied", str(path))
+            real_write(path, text)
+
+        def parallel_seat(p, r, t):
+            held.set()  # a poll opens run.json just as this seat lands
+            return 0, findings_block([])
+
+        self.use_seats({"par": parallel_seat,
+                        "ser": lambda p, r, t: (0, findings_block([]))})
+        meta = {"ts": "t", "mode": "task", "question": "q", "round": 1,
+                "planned": ["par", "ser"], "repair": False}
+        with patch.object(panel, "_atomic_write", write):
+            panel.execute(self.tmp, meta, ["par", "ser"], {"_default": "p"},
+                          self.tmp, 5, {"ser": {"serial": True}})
+        saved = json.loads((self.tmp / "run.json").read_text())
+        self.assertTrue(saved["completed"])
+        self.assertTrue((self.tmp / "ser.md").exists())
+        self.assertEqual(set(saved["seat_timings"]), {"par", "ser"})
 
     def test_no_metered_filters_default_explicit_and_preset_plans(self):
         for selection in ([], ["--seats", ",".join(self.registry)], ["--preset", "sample"]):

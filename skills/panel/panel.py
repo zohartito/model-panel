@@ -275,6 +275,7 @@ _STOP_SIGNUM = [0]
 HARD_EXIT_AFTER = 20  # seconds the main thread gets to unwind after a stop
 _ACTIVE = set()  # threads inside a seat call (ask + persist)
 _ACTIVE_LOCK = threading.Lock()
+_META_LOCK = threading.Lock()  # run.json writes from seat workers
 
 
 def _ps(args, timeout):
@@ -2335,12 +2336,14 @@ STATS_MTIME_GRACE = 60
 
 
 def stats_for(seat, runs_root):
-    """Nearest-rank minutes from run start to seat-file mtime, across repos.
+    """Nearest-rank minutes per seat attempt, across repos.
 
-    Includes failed attempts as well as successful ones. This is elapsed
-    completion time (including queueing/repair), not model execution time.
-    Resume/edit mtimes beyond timeout + 60 seconds are excluded. Earlier
-    rewrites and model changes cannot be distinguished in legacy metadata.
+    Includes failed attempts as well as successful ones. A run that recorded
+    `seat_timings` supplies the seat's measured call_s + repair_s (its last
+    attempt, resumes included, without queueing behind other seats). Legacy
+    runs fall back to run start -> seat-file mtime, which is elapsed
+    completion time; there, mtimes beyond timeout + 60 seconds are excluded
+    and earlier rewrites and model changes cannot be distinguished.
     """
     samples = []
     if not re.fullmatch(r"[\w-]+", seat):
@@ -2358,6 +2361,14 @@ def stats_for(seat, runs_root):
                 continue
             if not re.fullmatch(re.escape(ts) + r"(?:_\d+)?", path.parent.name):
                 continue
+            timings = meta.get("seat_timings")
+            timing = timings.get(seat) if isinstance(timings, dict) else None
+            if isinstance(timing, dict):
+                parts = [timing.get("call_s"), timing.get("repair_s", 0)]
+                if all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                       and math.isfinite(v) and v >= 0 for v in parts):
+                    samples.append(sum(parts) / 60)
+                    continue
             # Naive datetime.timestamp uses the machine's local timezone,
             # matching the local strftime timestamp written by panel.
             start = datetime.datetime.strptime(ts, "%Y%m%d_%H%M%S").timestamp()
@@ -2405,8 +2416,9 @@ def print_estimate(names, registry, runs_root, rest=(), merge=False):
     if merge and judge in PANEL:
         print(f"conditional merge judge: {judge}, "
               f"billing={billing_for(judge, registry)} (outside seat table)")
-    print("Approximate elapsed completion times, including failed attempts; "
-          "nearest-rank percentiles. Files later than timeout + 60s are ignored.")
+    print("Recorded seat call+repair times (older runs: elapsed to answer "
+          "mtime), including failed attempts; nearest-rank percentiles. "
+          "Legacy files later than timeout + 60s are ignored.")
     print("History spans tasks and model versions; queueing, retries and edits "
           "can affect mtimes. Slowest P95 is not a whole-run deadline.")
 
@@ -2565,16 +2577,23 @@ def execute(outdir, meta, names, prompts, repo, timeout, registry):
     unit = ("defect" if meta.get("mode") == DIFF_MODE
             else "position, risk or claim")
 
+    # measured seat time, not run-start-to-mtime: a resume overwrites only
+    # the seats it re-runs, and each lands in run.json with its answer so a
+    # stopped run keeps the timings of the seats that finished
+    timings = meta.setdefault("seat_timings", {})
+
     def _call(name):
         """Ask one seat and persist its answer HERE, in the worker, the
         moment it lands: a stop signal must never find an answer that had
         returned but was still waiting for the main thread to write it."""
         with _tracked_call():
+            started, t0 = time.time(), time.monotonic()
             try:
                 code, out = PANEL[name](prompts.get(name, prompts["_default"]),
                                         repo, timeout)
             except Exception as exc:  # noqa: BLE001 - one seat never kills a run
                 code, out = -5, f"seat raised: {exc!r}"
+            call_s, repair_s = time.monotonic() - t0, 0.0
             if code == NOT_STARTED:  # panel stopping: still owed, resumable
                 return code, out
             if (repair and code == 0 and out.strip()
@@ -2584,9 +2603,21 @@ def execute(outdir, meta, names, prompts, repo, timeout, registry):
                 # complete while its repair call is out
                 _atomic_write(outdir / f"{name}.md",
                               f"# {name} (exit {code}, repairing)\n\n{out}\n")
+                t1 = time.monotonic()
                 out = repair_block(name, out, repo, timeout, unit)
+                repair_s = time.monotonic() - t1
             _atomic_write(outdir / f"{name}.md",
                           f"# {name} (exit {code})\n\n{out}\n")
+            with _META_LOCK:
+                timings[name] = {"started": round(started, 3),
+                                 "ended": round(time.time(), 3),
+                                 "call_s": round(call_s, 3),
+                                 "repair_s": round(repair_s, 3),
+                                 "code": code, "model": models.get(name)}
+                try:
+                    _atomic_write(outdir / RUN_META, json.dumps(meta, indent=2))
+                except OSError:  # e.g. a status poll holds run.json open on
+                    pass  # Windows; the timing stays in meta for the next write
             record_seat_health(name, code, out)
             return code, out
 
@@ -2608,7 +2639,8 @@ def execute(outdir, meta, names, prompts, repo, timeout, registry):
         _report(name, code, out)
 
     meta["completed"] = True
-    _atomic_write(outdir / RUN_META, json.dumps(meta, indent=2))
+    with _META_LOCK:
+        _atomic_write(outdir / RUN_META, json.dumps(meta, indent=2))
 
 
 def grade(rundir, keypath, registry):
