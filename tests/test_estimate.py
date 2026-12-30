@@ -225,6 +225,34 @@ class EstimateTests(TempRunCase):
             gate.set()
             thread.join(15)
 
+    def test_a_locked_run_json_as_a_seat_lands_does_not_abort_the_run(self):
+        # On Windows os.replace fails while a status poll holds run.json open.
+        # A parallel seat's timing write hitting that must not skip the serial
+        # seat or leave the run incomplete.
+        real_write, held = panel._atomic_write, threading.Event()
+
+        def write(path, text):
+            if Path(path).name == panel.RUN_META and held.is_set():
+                held.clear()
+                raise PermissionError(13, "Access is denied", str(path))
+            real_write(path, text)
+
+        def parallel_seat(p, r, t):
+            held.set()  # a poll opens run.json just as this seat lands
+            return 0, findings_block([])
+
+        self.use_seats({"par": parallel_seat,
+                        "ser": lambda p, r, t: (0, findings_block([]))})
+        meta = {"ts": "t", "mode": "task", "question": "q", "round": 1,
+                "planned": ["par", "ser"], "repair": False}
+        with patch.object(panel, "_atomic_write", write):
+            panel.execute(self.tmp, meta, ["par", "ser"], {"_default": "p"},
+                          self.tmp, 5, {"ser": {"serial": True}})
+        saved = json.loads((self.tmp / "run.json").read_text())
+        self.assertTrue(saved["completed"])
+        self.assertTrue((self.tmp / "ser.md").exists())
+        self.assertEqual(set(saved["seat_timings"]), {"par", "ser"})
+
     def test_no_metered_filters_default_explicit_and_preset_plans(self):
         for selection in ([], ["--seats", ",".join(self.registry)], ["--preset", "sample"]):
             with self.subTest(selection=selection):

@@ -2614,7 +2614,10 @@ def execute(outdir, meta, names, prompts, repo, timeout, registry):
                                  "call_s": round(call_s, 3),
                                  "repair_s": round(repair_s, 3),
                                  "code": code, "model": models.get(name)}
-                _atomic_write(outdir / RUN_META, json.dumps(meta, indent=2))
+                try:
+                    _atomic_write(outdir / RUN_META, json.dumps(meta, indent=2))
+                except OSError:  # e.g. a status poll holds run.json open on
+                    pass  # Windows; the timing stays in meta for the next write
             record_seat_health(name, code, out)
             return code, out
 
